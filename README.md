@@ -24,7 +24,7 @@ cd ../node-module && npm install
 cd ../d-service && npm run build && node dist/d-service.js
 ```
 
-Отдельно можно запустить consumer и producer:
+Отдельно в других терминалах запустить consumer и producer:
 
 ```bash
 cd node-module && node consumer.js
