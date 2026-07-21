@@ -1,0 +1,11 @@
+{
+  "name": "node-module",
+  "version": "1.0.0",
+  "main": "consumer.js",
+  "scripts": {
+    "start": "node consumer.js"
+  },
+  "dependencies": {
+    "amqplib": "^2.0.1"
+  }
+}
