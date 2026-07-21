@@ -11,60 +11,68 @@
 - `producer/producer.js` — отправитель событий
 - `node-module/consumer.js` — прямой consumer для `student.#`
 
-## Быстрый запуск
 
-Выполняйте команды из корня репозитория (`rabbit-demo`).
+## Ручной запуск по шагам
+
+Перед первым поднять сервиc и инициализировать подписки:
 
 ```bash
 docker-compose up -d
-cd d-service && npm install
-node init-subs.js
-cd ../producer && npm install
-cd ../node-module && npm install
-cd ../d-service && npm run build && node dist/d-service.js
+cd d-service && npm install && node init-subs.js
 ```
 
-Отдельно в других терминалах запустить consumer и producer:
+В разных терминалах выполнить:
 
-```bash
-cd node-module && node consumer.js
-cd producer && node producer.js
-```
+#### d-service
 
-## Makefile
+`cd d-service && npm install && npm run build && node dist/d-service.js`
 
-Основные цели:
+#### producer
+`cd producer && npm install && node producer.js`
+
+#### node-module
+`cd node-module && npm install && node consumer.js`
+
+#### Проверка сообщений
+Логи D-service: смотрите вывод терминала с make start
+RabbitMQ UI: http://localhost:15672
+
+#### Очистка
+docker-compose down -v
+killall node || true
+
+
+## Запуск через `make`
+
+Из корня репозитория (`rabbit-demo`):
 
 ```bash
 make up
 make build
-make start
 make init-subs
-make producer
-make test-empty
-make test-filled
-make test-bad2
-make test-all
+make start
 ```
 
-Что они делают:
-- `make up` — запускает Docker-контейнеры
-- `make build` — собирает `d-service`
-- `make start` — безопасно запускает `d-service` (убивает старый процесс на `:3000`)
-- `make init-subs` — инициализирует подписки в БД
-- `make producer` — запускает `producer.js`
-- `make test-*` — запускают сценарии и показывают полезный вывод
-- `make test-all` — запускает все сценарии последовательно
+После этого:
+
+```bash
+make producer
+```
+
+Или, если нужен прямой consumer:
+
+```bash
+cd node-module && node consumer.js
+```
 
 ## Наблюдение за сообщениями
 
-Чтобы увидеть реальный поток событий:
-
+Поток сообщений 
 ```bash
 tail -f /tmp/rabbit-demo-d-service.log
 ```
 
-Или открыть RabbitMQ UI:
+Или RabbitMQ UI:
 
 ```text
 http://localhost:15672
@@ -73,15 +81,13 @@ http://localhost:15672
 ## Очистка
 
 ```bash
-docker-compose down
-docker-compose down -v
+docker-compose down -v # или make down-v
 killall node
-killall -9 node
 ```
 
-## Как работает модуль
+## Работа сервиса, модулей и подписок
 
-Модуль не подписывается напрямую на exchange. Он регистрируется через HTTP API `d-service`.
+Модуль не подписывается напрямую на exchange. Вместо этого он регистрируется (подписывается) через HTTP API `d-service`.
 
 ### 1. Регистрация модуля
 
