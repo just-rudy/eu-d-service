@@ -47,9 +47,32 @@ function nextRetry(attempts: number): Date {
 
 // Отправка HTTP-запроса к модулю
 async function sendHttp(url: string, payload: any, topic?: string, messageId?: string): Promise<number> {
-  // имитация ответа
-  console.log(`sendHttp -> ${url} topic=${topic ?? "-"} messageId=${messageId ?? "-"}`);
-  return Math.random() > 0.3 ? 200 : 500;
+  // // Фейковый HTTP
+  // console.log(`sendHttp -> ${url} topic=${topic ?? "-"} messageId=${messageId ?? "-"}`);
+  // return Math.random() > 0.3 ? 200 : 500;
+
+  const response = await fetch(url, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({
+      messageId,
+      topic,
+      payload,
+    }),
+  });
+
+  const responseText = await response.text();
+  console.log(
+    `sendHttp -> ${url} topic=${topic ?? "-"} messageId=${messageId ?? "-"} status=${response.status} body=${responseText || "<empty>"}`
+  );
+
+  if (!response.ok) {
+    throw new Error(`module responded with status ${response.status}: ${responseText || "<empty>"}`);
+  }
+
+  return 200;
 }
 
 function sleep(ms: number) {
