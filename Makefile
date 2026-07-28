@@ -3,6 +3,7 @@
 
 PG_URL ?= postgres://postgres:postgres@localhost:5432/events
 D_SERVICE_PID_FILE := .d-service.pid
+WORKERS ?= 4
 
 # Запуск инфраструктуры
 
@@ -40,8 +41,15 @@ stop:
 
 start: up
 	$(MAKE) --no-print-directory stop
-	cd d-service && node dist/d-service.js > /tmp/rabbit-demo-d-service.log 2>&1 & echo $$! > ../$(D_SERVICE_PID_FILE)
-	sleep 2
+	cd d-service && node dist/d-service.js
+
+start-http: up
+	$(MAKE) --no-print-directory stop
+	cd d-service && npm run start:ts -- --mode=http
+
+start-worker: up
+	$(MAKE) --no-print-directory stop
+	cd d-service && npm run start:ts -- --mode=worker --workers=$(WORKERS)
 
 # Показать последние строки лога d-service
 

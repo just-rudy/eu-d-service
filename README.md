@@ -25,7 +25,47 @@ cd d-service && npm install && node init-subs.js
 
 #### d-service
 
-`cd d-service && npm install && npm run build && node dist/d-service.js`
+```bash
+cd d-service
+npm install
+```
+
+- HTTP-only mode (регистрация/разрегистрация, но без обработки сообщений):
+
+```bash
+npm run start:ts -- --mode=http
+```
+
+- Worker режим (HTTP API + обработка сообщений, по умолчанию 4 воркера):
+
+```bash
+npm run start:ts -- --mode=worker --workers=4
+```
+
+> В этом режиме `d-service` запускается в foreground, и в терминале вы увидите:
+> - `consumer started for ...`
+> - `DELIVERED ...` или `delivery error ...`
+> Если вы зарегистрировали модуль с URL `http://localhost:4001/receive`, то на этом адресе должен слушать HTTP-сервер.
+
+- Если нужен старый вариант через собранный JS:
+
+```bash
+npm run build
+node dist/d-service.js
+```
+
+- Альтернативно можно указать режим через env:
+
+```bash
+MODE=worker WORKERS=6 npm run start:ts
+```
+
+- Также доступны готовые npm-скрипты:
+
+```bash
+npm run start:http
+npm run start:worker
+```
 
 #### producer
 `cd producer && npm install && node producer.js`
@@ -52,6 +92,15 @@ make build
 make init-subs
 make start
 ```
+
+Для http и worker режимов:
+
+```bash
+make start-http
+make start-worker WORKERS=4
+```
+
+`make start-http` и `make start-worker` теперь запускают `d-service` в foreground, поэтому логи видно сразу в терминале.
 
 После этого:
 
@@ -149,3 +198,4 @@ curl -X POST http://localhost:3000/unregister \
 - удаляет очередь RabbitMQ
 - снимает consumer
 - удаляет записи из `subscriptions`
+

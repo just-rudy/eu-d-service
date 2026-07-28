@@ -6,7 +6,8 @@ import { RABBIT_URL, EXCHANGE, HTTP_PORT, REGISTRATION_SECRET } from "./config.j
 const app = express();
 app.use(express.json());
 
-// --- helpers -----------------------------------------------------------------
+// ...existing code...
+
 // Единая обработка ошибок
 function sendError(res: any, status: number, error: string, details: unknown = null) {
   return res.status(status).json({ ok: false, error, details });
@@ -47,10 +48,6 @@ function nextRetry(attempts: number): Date {
 
 // Отправка HTTP-запроса к модулю
 async function sendHttp(url: string, payload: any, topic?: string, messageId?: string): Promise<number> {
-  // // Фейковый HTTP
-  // console.log(`sendHttp -> ${url} topic=${topic ?? "-"} messageId=${messageId ?? "-"}`);
-  // return Math.random() > 0.3 ? 200 : 500;
-
   const response = await fetch(url, {
     method: "POST",
     headers: {
@@ -79,39 +76,61 @@ function sleep(ms: number) {
   return new Promise((r) => setTimeout(r, ms));
 }
 
-const queueConsumers: Record<string, string> = {};
-let consumerChannel: amqp.Channel | null = null;
+// --- Изменено: поддержка нескольких worker-каналов ---------------------------
+// Теперь массив каналов: каждый воркер — свой канал; для каждой очереди создаём ровно одного consumer’а.
+const consumerChannels: amqp.Channel[] = [];
+type ConsumerRef = { channelIndex: number; consumerTag: string };
+const queueConsumers: Record<string, ConsumerRef> = {};
 
+function getQueueChannelIndex(queueName: string, workerCount: number) {
+  let hash = 0;
+  for (let i = 0; i < queueName.length; i++) {
+    hash = (hash * 31 + queueName.charCodeAt(i)) >>> 0;
+  }
+  return hash % workerCount;
+}
+
+// consumeModuleQueue теперь создаёт consumer'а на одном worker-канале.
+// Если каналов нет — функция ничего не делает (http-only режим).
 async function consumeModuleQueue(
   queueName: string,
   moduleId: string,
   url: string,
   topics: string[] = []
 ) {
-  if (!consumerChannel) return;
-  if (queueConsumers[queueName]) return;
+  if (consumerChannels.length === 0) return; // http-only mode — не создаём потребителей
 
-  await consumerChannel.assertQueue(queueName, { durable: true });
+  const channelIndex = getQueueChannelIndex(queueName, consumerChannels.length);
+  const ch = consumerChannels[channelIndex];
+  const existing = queueConsumers[queueName];
+  if (existing && existing.channelIndex === channelIndex) return;
+
+  await ch.assertQueue(queueName, { durable: true });
   if (topics.length > 0) {
-    await bindTopics(consumerChannel, queueName, topics);
+    await bindTopics(ch, queueName, topics);
   }
 
-  const { consumerTag } = await consumerChannel.consume(queueName, async (msg) => {
+  const { consumerTag } = await ch.consume(queueName, async (msg) => {
     if (!msg) return;
-    await handleIncomingMessage(msg, { moduleId, url, queueName });
+    await handleIncomingMessage(ch, msg, { moduleId, url, queueName });
   });
 
-  queueConsumers[queueName] = consumerTag;
-  console.log(`consumer started for ${queueName}`);
+  queueConsumers[queueName] = { channelIndex, consumerTag };
+  console.log(`consumer started for ${queueName} on worker ${channelIndex}`);
 }
 
+// Отмена consumer'а для очереди
 async function cancelModuleConsumer(queueName: string) {
-  if (!consumerChannel) return;
-  const consumerTag = queueConsumers[queueName];
-  if (!consumerTag) return;
-  await consumerChannel.cancel(consumerTag).catch(() => {});
+  const ref = queueConsumers[queueName];
+  if (!ref) return;
+
+  const ch = consumerChannels[ref.channelIndex];
+  if (ch) {
+    await ch.cancel(ref.consumerTag).catch(() => { });
+    console.log(`consumer stopped for ${queueName} on worker ${ref.channelIndex}`);
+  }
+
   delete queueConsumers[queueName];
-  console.log(`consumer stopped for ${queueName}`);
 }
 
 // --- API: register / unregister ---------------------------------------------
@@ -162,7 +181,7 @@ app.post("/register", async (req, res) => {
     // Сохраняем подписки в таблицу subscriptions
     const client = await pool.connect();
     try {
-        await client.query("BEGIN");
+      await client.query("BEGIN");
       for (const topic of topics) {
         await client.query(
           `INSERT INTO subscriptions (module_id, topic, url, queue_name, active, created_at)
@@ -183,22 +202,24 @@ app.post("/register", async (req, res) => {
       client.release();
     }
 
-    if (consumerChannel) {
+    // Если мы уже в worker-режиме — прикрепляем потребителей к новым/обновлённым очередям
+    if (consumerChannels.length > 0) {
       await consumeModuleQueue(queueName, moduleId, url, topics);
     }
 
+    console.log(`module registered: ${moduleId}, queue=${queueName}, topics=${topics.join(",")}`);
     return res.json({ ok: true, message: "module registered", moduleId, queueName, topics });
   } catch (e: any) {
     return sendError(res, 500, "registration failed", e?.message || String(e));
   } finally {
-    if (ch) await ch.close().catch(() => {});
-    if (conn) await (conn as any).close().catch(() => {});
+    if (ch) await ch.close().catch(() => { });
+    if (conn) await (conn as any).close().catch(() => { });
   }
 });
 
 // POST /unregister -- удалить очередь, подписки и pending_messages модуля
 app.post("/unregister", async (req, res) => {
-    if (!isAuthorized(req)) {
+  if (!isAuthorized(req)) {
     return sendError(
       res,
       403,
@@ -235,7 +256,7 @@ app.post("/unregister", async (req, res) => {
     } catch {
       // игнорируем ошибку удаления очереди
     }
-    if (consumerChannel) {
+    if (consumerChannels.length > 0) {
       await cancelModuleConsumer(queueName);
     }
 
@@ -252,12 +273,12 @@ app.post("/unregister", async (req, res) => {
 
     return res.json({ ok: true, message: "module unregistered", moduleId, queueName });
   } catch (e: any) {
-    await client.query("ROLLBACK").catch(() => {});
+    await client.query("ROLLBACK").catch(() => { });
     return sendError(res, 500, "unregistration failed", e?.message || String(e));
   } finally {
     client.release();
-    if (ch) await ch.close().catch(() => {});
-    if (conn) await (conn as any).close().catch(() => {});
+    if (ch) await ch.close().catch(() => { });
+    if (conn) await (conn as any).close().catch(() => { });
   }
 });
 
@@ -270,7 +291,9 @@ type QueueMetadata = {
   queueName: string;
 };
 
+// Изменено: теперь handleIncomingMessage принимает канал, чтобы ack делать на правильном канале
 async function handleIncomingMessage(
+  ch: amqp.Channel,
   msg: amqp.ConsumeMessage,
   metadata: QueueMetadata
 ) {
@@ -288,7 +311,7 @@ async function handleIncomingMessage(
       );
 
       if (status === 200) {
-        consumerChannel?.ack(msg);
+        ch.ack(msg);
         console.log(`DELIVERED ${data.messageId} -> ${metadata.moduleId}`);
         return;
       }
@@ -315,14 +338,33 @@ async function handleIncomingMessage(
   }
 }
 
-// Запуск consumer + воркеры
-async function start() {
+// --- Запуск: разделение режимов ------------------------------------------------
+
+// Простая парсилка аргументов: --mode=worker|http|http-only|all, --workers=N
+function getArg(name: string) {
+  const match = process.argv.find((a) => a.startsWith(`--${name}=`));
+  return match ? match.split("=")[1] : undefined;
+}
+
+function normalizeMode(mode: string) {
+  const value = mode.toLowerCase();
+  if (value === "http" || value === "http-only") return "http";
+  if (value === "worker") return "worker";
+  return "all";
+}
+
+// startWorkers: создаём N каналов (один connection + channel per worker is fine, or multiple connections).
+// Для простоты — один connection и N каналов.
+async function startWorkers(workerCount = 4) {
+  const count = workerCount > 0 ? workerCount : 4;
+
   const conn = await amqp.connect(RABBIT_URL);
-  consumerChannel = await conn.createChannel();
+  for (let i = 0; i < count; i++) {
+    const ch = await conn.createChannel();
+    await ch.assertExchange(EXCHANGE, "topic", { durable: true });
+    consumerChannels.push(ch);
+  }
 
-  await consumerChannel.assertExchange(EXCHANGE, "topic", { durable: true });
-
-  // Загружаем все активные модули и запускаем потребителей на их очередях
   const client = await pool.connect();
   try {
     const rows = await client.query(
@@ -340,10 +382,31 @@ async function start() {
     client.release();
   }
 
-  console.log("D-service started");
-
-
+  console.log(`D-service workers started (${count} workers)`);
   app.listen(HTTP_PORT, () => console.log(`HTTP API started on ${HTTP_PORT}`));
+}
+
+// startHttpOnly: запускаем только HTTP API, не создаём потребителей
+async function startHttpOnly() {
+  console.log("D-service started in HTTP-only mode (no message processing)");
+  app.listen(HTTP_PORT, () => console.log(`HTTP API started on ${HTTP_PORT}`));
+}
+
+// Сохраняем прежнее поведение по умолчанию: all = workers + HTTP
+async function start() {
+  const modeArg = getArg("mode") || process.env.MODE || "all";
+  const mode = normalizeMode(modeArg);
+  const workers = Number(getArg("workers") || process.env.WORKERS || "4");
+  const workerCount = Number.isFinite(workers) && workers > 0 ? workers : 4;
+
+  console.log(`starting d-service mode=${mode} workers=${workerCount}`);
+
+  if (mode === "http") {
+    await startHttpOnly();
+    return;
+  }
+
+  await startWorkers(workerCount);
 }
 
 start().catch((e) => {

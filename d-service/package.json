@@ -4,9 +4,14 @@
   "description": "",
   "main": "d-service.js",
   "scripts": {
-    "start": "node d-service.js",
+    "start": "node dist/d-service.js",
+    "start:all": "node dist/d-service.js",
+    "start:http": "node dist/d-service.js --mode=http",
+    "start:worker": "node dist/d-service.js --mode=worker",
     "build": "tsc && cp db.js config.js dist/",
-    "start:ts": "node dist/d-service.js",
+    "start:ts": "npx ts-node d-service.ts",
+    "start:ts:http": "npx ts-node d-service.ts --mode=http",
+    "start:ts:worker": "npx ts-node d-service.ts --mode=worker",
     "status": "node status.js",
     "test": "echo \"Error: no test specified\" && exit 1"
   },
@@ -20,6 +25,8 @@
     "uuid": "^14.0.1"
   },
   "devDependencies": {
-    "@types/node": "^26.1.1"
+    "@types/node": "^26.1.1",
+    "ts-node": "^10.9.1",
+    "typescript": "^5.5.0"
   }
 }
