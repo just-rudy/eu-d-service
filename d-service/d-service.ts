@@ -1,12 +1,12 @@
 import * as amqp from "amqplib";
 import express from "express";
+import cluster from "cluster";
 import { pool } from "./db.js";
 import { RABBIT_URL, EXCHANGE, HTTP_PORT, REGISTRATION_SECRET } from "./config.js";
 
 const app = express();
 app.use(express.json());
 
-// ...existing code...
 
 // Единая обработка ошибок
 function sendError(res: any, status: number, error: string, details: unknown = null) {
@@ -76,13 +76,14 @@ function sleep(ms: number) {
   return new Promise((r) => setTimeout(r, ms));
 }
 
-// --- Изменено: поддержка нескольких worker-каналов ---------------------------
-// Теперь массив каналов: каждый воркер — свой канал; для каждой очереди создаём ровно одного consumer’а.
-const consumerChannels: amqp.Channel[] = [];
-type ConsumerRef = { channelIndex: number; consumerTag: string };
-const queueConsumers: Record<string, ConsumerRef> = {};
 
-function getQueueChannelIndex(queueName: string, workerCount: number) {
+// Каждый worker создаёт по одному channel на каждую очередь, за которую он отвечает.
+type WorkerConsumerRef = { channel: amqp.Channel; consumerTag: string };
+
+// В worker-процессе: отображение queueName -> consumer ref
+const localQueueConsumers: Record<string, WorkerConsumerRef> = {};
+
+function getQueueWorkerIndex(queueName: string, workerCount: number) {
   let hash = 0;
   for (let i = 0; i < queueName.length; i++) {
     hash = (hash * 31 + queueName.charCodeAt(i)) >>> 0;
@@ -90,47 +91,78 @@ function getQueueChannelIndex(queueName: string, workerCount: number) {
   return hash % workerCount;
 }
 
-// consumeModuleQueue теперь создаёт consumer'а на одном worker-канале.
-// Если каналов нет — функция ничего не делает (http-only режим).
-async function consumeModuleQueue(
-  queueName: string,
-  moduleId: string,
-  url: string,
-  topics: string[] = []
-) {
-  if (consumerChannels.length === 0) return; // http-only mode — не создаём потребителей
-
-  const channelIndex = getQueueChannelIndex(queueName, consumerChannels.length);
-  const ch = consumerChannels[channelIndex];
-  const existing = queueConsumers[queueName];
-  if (existing && existing.channelIndex === channelIndex) return;
-
+// Worker: создать consumer для очереди (каждая очередь — свой канал)
+async function workerCreateConsumer(conn: amqp.Connection, queueName: string, moduleId: string, url: string, topics: string[]) {
+  if (localQueueConsumers[queueName]) return;
+  const ch = await (conn as any).createChannel();
+  await ch.assertExchange(EXCHANGE, "topic", { durable: true });
   await ch.assertQueue(queueName, { durable: true });
-  if (topics.length > 0) {
-    await bindTopics(ch, queueName, topics);
-  }
+  if (topics.length > 0) await bindTopics(ch, queueName, topics);
 
   const { consumerTag } = await ch.consume(queueName, async (msg) => {
     if (!msg) return;
     await handleIncomingMessage(ch, msg, { moduleId, url, queueName });
   });
 
-  queueConsumers[queueName] = { channelIndex, consumerTag };
-  console.log(`consumer started for ${queueName} on worker ${channelIndex}`);
+  localQueueConsumers[queueName] = { channel: ch, consumerTag };
+  console.log(`consumer started for ${queueName} (worker pid=${process.pid})`);
 }
 
-// Отмена consumer'а для очереди
-async function cancelModuleConsumer(queueName: string) {
-  const ref = queueConsumers[queueName];
+async function workerCancelConsumer(queueName: string) {
+  const ref = localQueueConsumers[queueName];
   if (!ref) return;
+  try {
+    await ref.channel.cancel(ref.consumerTag).catch(() => { });
+    await ref.channel.close().catch(() => { });
+  } catch { }
+  delete localQueueConsumers[queueName];
+  console.log(`consumer stopped for ${queueName} (worker pid=${process.pid})`);
+}
 
-  const ch = consumerChannels[ref.channelIndex];
-  if (ch) {
-    await ch.cancel(ref.consumerTag).catch(() => { });
-    console.log(`consumer stopped for ${queueName} on worker ${ref.channelIndex}`);
-  }
+// Worker runtime статус
+let workerConn: amqp.Connection | null = null;
+let pendingMessages: any[] = [];
 
-  delete queueConsumers[queueName];
+// Сообщения { type: 'add'|'remove', queueName, moduleId, url, topics }
+if (cluster.isWorker) {
+  (async () => {
+    try {
+      workerConn = await amqp.connect(RABBIT_URL) as any;
+    } catch (e) {
+      console.error('worker failed to connect to rabbit', e);
+      process.exit(1);
+    }
+
+    process.on('message', async (m: any) => {
+      try {
+        if (!m || !m.type) return;
+        const workerCount = Number(process.env.WORKER_COUNT || '1');
+        const workerIndex = Number(process.env.WORKER_INDEX || '0');
+        const assigned = getQueueWorkerIndex(m.queueName, workerCount) === workerIndex;
+        if (!assigned) return;
+
+        if (m.type === 'add') {
+          if (workerConn) {
+            await workerCreateConsumer(workerConn, m.queueName, m.moduleId, m.url, m.topics || []);
+          } else {
+            pendingMessages.push(m);
+          }
+        } else if (m.type === 'remove') {
+          await workerCancelConsumer(m.queueName);
+        }
+      } catch (e) {
+        console.error('worker message handler error', e);
+      }
+    });
+
+    // обработка всех текущих сообщений
+    if (pendingMessages.length > 0) {
+      for (const m of pendingMessages) {
+        if (m.type === 'add') await workerCreateConsumer(workerConn!, m.queueName, m.moduleId, m.url, m.topics || []);
+      }
+      pendingMessages = [];
+    }
+  })();
 }
 
 // --- API: register / unregister ---------------------------------------------
@@ -202,9 +234,11 @@ app.post("/register", async (req, res) => {
       client.release();
     }
 
-    // Если мы уже в worker-режиме — прикрепляем потребителей к новым/обновлённым очередям
-    if (consumerChannels.length > 0) {
-      await consumeModuleQueue(queueName, moduleId, url, topics);
+    // Если мы уже в worker-режиме — уведомляем мастер о новой очереди
+    if (cluster.isMaster && workersMap.length > 0) {
+      const idx = getQueueWorkerIndex(queueName, workersMap.length);
+      const w = workersMap[idx];
+      if (w) w.send({ type: 'add', queueName, moduleId, url, topics });
     }
 
     console.log(`module registered: ${moduleId}, queue=${queueName}, topics=${topics.join(",")}`);
@@ -256,8 +290,10 @@ app.post("/unregister", async (req, res) => {
     } catch {
       // игнорируем ошибку удаления очереди
     }
-    if (consumerChannels.length > 0) {
-      await cancelModuleConsumer(queueName);
+    if (cluster.isMaster && workersMap.length > 0) {
+      const idx = getQueueWorkerIndex(queueName, workersMap.length);
+      const w = workersMap[idx];
+      if (w) w.send({ type: 'remove', queueName, moduleId });
     }
 
     // удаляем подписки и ожидающие сообщения модуля
@@ -291,7 +327,7 @@ type QueueMetadata = {
   queueName: string;
 };
 
-// Изменено: теперь handleIncomingMessage принимает канал, чтобы ack делать на правильном канале
+// handleIncomingMessage принимает канал, чтобы ack делать на правильном канале
 async function handleIncomingMessage(
   ch: amqp.Channel,
   msg: amqp.ConsumeMessage,
@@ -353,37 +389,46 @@ function normalizeMode(mode: string) {
   return "all";
 }
 
-// startWorkers: создаём N каналов (один connection + channel per worker is fine, or multiple connections).
-// Для простоты — один connection и N каналов.
+// startWorkers (master): форкаем workerCount процессов и распределяем очереди
+const workersMap: cluster.Worker[] = [];
 async function startWorkers(workerCount = 4) {
   const count = workerCount > 0 ? workerCount : 4;
 
-  const conn = await amqp.connect(RABBIT_URL);
-  for (let i = 0; i < count; i++) {
-    const ch = await conn.createChannel();
-    await ch.assertExchange(EXCHANGE, "topic", { durable: true });
-    consumerChannels.push(ch);
-  }
-
-  const client = await pool.connect();
-  try {
-    const rows = await client.query(
-      `SELECT DISTINCT queue_name, module_id, url, array_agg(topic ORDER BY topic) as topics
-       FROM subscriptions
-       WHERE active = true
-       GROUP BY queue_name, module_id, url`
-    );
-
-    for (const row of rows.rows as any[]) {
-      const topics = Array.isArray(row.topics) ? row.topics : [];
-      await consumeModuleQueue(row.queue_name, row.module_id, row.url, topics);
+  if (cluster.isMaster) {
+    // fork workers
+    for (let i = 0; i < count; i++) {
+      const w = cluster.fork({ WORKER_INDEX: String(i), WORKER_COUNT: String(count) });
+      workersMap[i] = w;
     }
-  } finally {
-    client.release();
+
+    // загрузка подписок и распределение очередей между воркерами
+    const client = await pool.connect();
+    try {
+      const rows = await client.query(
+        `SELECT DISTINCT queue_name, module_id, url, array_agg(topic ORDER BY topic) as topics
+         FROM subscriptions
+         WHERE active = true
+         GROUP BY queue_name, module_id, url`
+      );
+
+      for (const row of rows.rows as any[]) {
+        const topics = Array.isArray(row.topics) ? row.topics : [];
+        const queueName = row.queue_name;
+        const idx = getQueueWorkerIndex(queueName, count);
+        const w = workersMap[idx];
+        if (w) {
+          w.send({ type: 'add', queueName, moduleId: row.module_id, url: row.url, topics });
+        }
+      }
+    } finally {
+      client.release();
+    }
+
+    console.log(`D-service master started (${count} workers)`);
+    app.listen(HTTP_PORT, () => console.log(`HTTP API started on ${HTTP_PORT}`));
+    return;
   }
 
-  console.log(`D-service workers started (${count} workers)`);
-  app.listen(HTTP_PORT, () => console.log(`HTTP API started on ${HTTP_PORT}`));
 }
 
 // startHttpOnly: запускаем только HTTP API, не создаём потребителей
@@ -392,7 +437,7 @@ async function startHttpOnly() {
   app.listen(HTTP_PORT, () => console.log(`HTTP API started on ${HTTP_PORT}`));
 }
 
-// Сохраняем прежнее поведение по умолчанию: all = workers + HTTP
+// all = workers + HTTP
 async function start() {
   const modeArg = getArg("mode") || process.env.MODE || "all";
   const mode = normalizeMode(modeArg);
