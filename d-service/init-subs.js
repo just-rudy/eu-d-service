@@ -35,47 +35,47 @@ async function init() {
    ON CONFLICT (module_id, topic) DO NOTHING`
     );
 
-    // --- Неправильные подписки для тестов ---
+    //   // --- Неправильные подписки для тестов ---
 
-    // Неправильный topic: producer никогда не отправляет student.deleted
-    await client.query(
-      `INSERT INTO subscriptions
-    (module_id, topic, url, queue_name, active)
-   VALUES
-    ('BAD1', 'student.deleted',
-     'http://localhost:4999/receive',
-     'q-BAD1',
-     true)
-   ON CONFLICT (module_id, topic) DO NOTHING`
-    );
+    //   // Неправильный topic: producer никогда не отправляет student.deleted
+    //   await client.query(
+    //     `INSERT INTO subscriptions
+    //   (module_id, topic, url, queue_name, active)
+    //  VALUES
+    //   ('BAD1', 'student.deleted',
+    //    'http://localhost:4999/receive',
+    //    'q-BAD1',
+    //    true)
+    //  ON CONFLICT (module_id, topic) DO NOTHING`
+    //   );
 
-    // Неправильный URL: сервис на localhost:9999 не существует
-    await client.query(
-      `INSERT INTO subscriptions
-    (module_id, topic, url, queue_name, active)
-   VALUES
-    ('BAD2', 'student.updated',
-     'http://localhost:9999/receive',
-     'q-BAD2',
-     true)
-   ON CONFLICT (module_id, topic) DO NOTHING`
-    );
+    //   // Неправильный URL: сервис на localhost:9999 не существует
+    //   await client.query(
+    //     `INSERT INTO subscriptions
+    //   (module_id, topic, url, queue_name, active)
+    //  VALUES
+    //   ('BAD2', 'student.updated',
+    //    'http://localhost:9999/receive',
+    //    'q-BAD2',
+    //    true)
+    //  ON CONFLICT (module_id, topic) DO NOTHING`
+    //   );
 
-    // Неактивная подписка: очередь не должна потребляться
-    await client.query(
-      `INSERT INTO subscriptions
-    (module_id, topic, url, queue_name, active)
-   VALUES
-    ('BAD3', 'student.expelled',
-     'http://localhost:4003/receive',
-     'q-BAD3',
-     false)
-   ON CONFLICT (module_id, topic) DO NOTHING`
-    );
+    //   // Неактивная подписка: очередь не должна потребляться
+    //   await client.query(
+    //     `INSERT INTO subscriptions
+    //   (module_id, topic, url, queue_name, active)
+    //  VALUES
+    //   ('BAD3', 'student.expelled',
+    //    'http://localhost:4003/receive',
+    //    'q-BAD3',
+    //    false)
+    //  ON CONFLICT (module_id, topic) DO NOTHING`
+    //   );
 
     await client.query("COMMIT");
 
-    console.log("subscriptions initialized: correct and incorrect");
+    console.log("subscriptions initialized");
   } catch (err) {
     await client.query("ROLLBACK");
     console.error("init failed", err);

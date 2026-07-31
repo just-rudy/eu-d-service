@@ -16,3 +16,12 @@ CREATE TABLE subscriptions (
 
     UNIQUE (module_id, topic)
 );
+
+-- INSERT INTO subscriptions
+-- (module_name, url, topic)
+-- VALUES
+-- (
+--     'php-module',
+--     'http://php-module:8080',
+--     'student.updated'
+-- );
